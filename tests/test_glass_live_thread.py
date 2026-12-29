@@ -13,6 +13,7 @@
 import ctypes
 import os
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -64,7 +65,13 @@ SIZE = W * H * 4
 state = {"raw": bytes(SIZE), "vary": True, "grab": 0, "blur": 0, "present": 0}
 
 
+state["ui_grabs"] = 0
+ui_thread = threading.get_ident()
+
+
 def fake_frame(ww, hh):
+    if threading.get_ident() == ui_thread:
+        state["ui_grabs"] += 1
     state["grab"] += 1
     if state["vary"]:
         n = state["grab"] & 0xFF
@@ -119,10 +126,13 @@ check("模糊也由线程算（不是主线程）", state["blur"] > before_blur)
 check("贴上去的就是线程交来的那一帧", app.mn_glass == b"G" * 16)
 
 # ---------- 3. 线程活着时主线程的定时器不许插手（否则两边抢着抓屏）
-grab_before = state["grab"]
-app._tick_glass()
+# _tick_glass 调 Win32 时会释放 GIL，后台仍可正常抓屏。只统计 UI 线程的调用。
+check("检测前后台线程仍在运行", app._glass_thread_alive())
+grab_before = state["ui_grabs"]
+for _ in range(20):
+    app._tick_glass()
 check("线程在跑时 _tick_glass 直接返回、不再抓屏",
-      state["grab"] == grab_before, "grab +%d" % (state["grab"] - grab_before))
+      state["ui_grabs"] == grab_before, "UI grab +%d" % (state["ui_grabs"] - grab_before))
 
 # ---------- 4. 截图期间线程必须让路（否则「抓屏排除自己」会被两边来回改）
 app.capturing = True

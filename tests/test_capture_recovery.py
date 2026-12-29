@@ -24,6 +24,31 @@ class CaptureRecovery(unittest.TestCase):
             self.app._cancel_capture()
         self.app.auto_enabled = True
 
+    def test_window_then_element_without_pointer_motion(self):
+        a = self.app
+        ready = threading.Event()
+        a.auto_enabled = False
+        a.start_capture()
+        hwnd = a.hwnd_overlay
+        vx, vy = a.vs[:2]
+        with patch.object(a.window_probe, "query", return_value=(123, (vx, vy, 640, 480))), \
+             patch.object(a.probe, "query", return_value=(vx + 40, vy + 50, 100, 60)), \
+             patch.object(a.window_probe, "notify", lambda target: ready.set()), \
+             patch.object(a.probe, "notify", lambda target: ready.set()):
+            a.auto_enabled = True
+            a._update_auto(80, 80)
+            self.assertTrue(ready.wait(2))
+            a._on_overlay(hwnd, snap.WM_PROBE_READY, 0, 0)
+            self.assertEqual(a.auto_rect, (0, 0, 640, 480))
+            ready.clear()
+            a._on_overlay(hwnd, snap.WM_TIMER, snap.TIMER_ELEMENT, 0)
+            self.assertTrue(ready.wait(2))
+            a._on_overlay(hwnd, snap.WM_PROBE_READY, 0, 0)
+            self.assertEqual(a.auto_rect, (40, 50, 100, 60))
+            a._ov_down(80, 80)
+            a._ov_up()
+            self.assertEqual(a.sel, (40, 50, 100, 60))
+
     def test_hung_window(self):
         a = self.app
         entered = threading.Event()
