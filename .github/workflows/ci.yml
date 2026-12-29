@@ -47,6 +47,9 @@ jobs:
       - name: 慢窗口、遮罩丢失与重新截图
         run: python tests/test_capture_recovery.py
 
+      - name: 连续截图与托盘状态下的资源回收
+        run: python tools/verify_capture_cycles.py
+
       - name: 画笔链路测试
         run: python tests/test_pen.py
 
@@ -124,6 +127,9 @@ jobs:
             exit 1
           }
           Write-Host ("exe 大小: " + (Get-Item dist\SnapLite.exe).Length + " bytes")
+
+      - name: 启动打包后的程序并完成三轮截图
+        run: python tools/smoke_packaged.py
 
       - name: 上传构建产物
         uses: actions/upload-artifact@v4

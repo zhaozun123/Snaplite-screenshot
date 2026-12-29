@@ -1,6 +1,6 @@
 # SnapLite
 
-轻量级 Windows 截图标注工具。**纯 Python + Win32 原生接口（GDI / GDI+）实现，零第三方依赖**——整个项目只有一个 `snap.py`，没有 numpy、没有 PyQt、没有 Pillow。
+轻量级 Windows 截图标注工具。**纯 Python + Win32 原生接口（GDI / GDI+）实现，零第三方依赖**。入口为 `snap.py`，异步识别在 `capture_probe.py`，编辑逻辑在 `editing.py`。
 
 ![license](https://img.shields.io/badge/license-MIT-blue.svg)
 ![python](https://img.shields.io/badge/python-3.8%2B-blue.svg)
@@ -10,7 +10,17 @@
 
 ---
 
-## 下载
+## 1.4.1-r1 试用分支
+
+当前分支把截图遮罩的显示和窗口识别分开。下面的正式版下载链接仍指向旧版。试用包位于 [分支的 CI 记录](https://github.com/zhaozun123/Snaplite-screenshot/actions/workflows/ci.yml?query=branch%3Arefactor%2Fcapture-responsiveness) 中，登录后选择成功的构建，在 Artifacts 下载 SnapLite-win。先从托盘退出原版，再解压运行。两个版本共用原配置和单实例限制。
+
+- 打开截图后直接拖动即可框选，无须等高亮。鼠标停稳后尝试识别控件。
+- 还没选区时按 **F2** 可以切换手动框选与自动识别。手动模式不查询其他窗口，在程序退出前有效。遇到远程终端卡顿可先在普通桌面进入截图，按 F2 再按 Esc，然后切回终端截图。
+- 截图被其他窗口盖住时再按一次截图热键，会尝试将同一张截图和工具条调到前面。保存对话框打开时不抢焦点。
+- 如果按热键没有任何反应，可双击托盘图标对比。截屏耗时较长、第一帧提交失败和焦点异常会写入 `%APPDATA%\SnapLite\snap_error.log`。新增日志不记录窗口标题或截图内容。
+- 这个版本仍使用 GDI 抓屏。安全桌面、受保护画面和被远程软件拦截的快捷键都可能影响结果。
+
+## 正式版下载
 
 最新版本 **v1.4.1**（Windows 单文件绿色版，约 4.6 MB，64 位，双击即用，无需安装 Python）：
 
@@ -167,7 +177,9 @@ python -m PyInstaller SnapLite.spec --noconfirm --clean
 ## 项目结构
 
 ```
-snap.py              主程序（全部功能都在这一个文件里）
+snap.py              Windows 窗口、抓屏和渲染入口
+capture_probe.py     异步查询与多屏区域裁剪
+editing.py           编辑快照、手柄几何和马赛克增量计算
 ARCHITECTURE.md      代码结构说明：八段职责、改什么去哪里、三十个必知坑、自测清单
 SnapLite.spec        PyInstaller 打包配置
 make_ico.py          生成 app.ico（纯 BMP/AND 掩码，兼容各版本资源管理器）

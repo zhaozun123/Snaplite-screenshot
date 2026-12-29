@@ -1,7 +1,6 @@
 # 贡献指南
 
-感谢你愿意为 SnapLite 花时间。这个项目很小，门槛也就低——所有功能都在一个
-`snap.py` 里，改完直接跑就能看到效果。
+感谢你愿意为 SnapLite 花时间。这个项目很小，门槛也就低——Windows 入口是 `snap.py`，窗口查询和编辑算法分别在 `capture_probe.py` 与 `editing.py`。
 
 ## 环境
 
@@ -20,6 +19,8 @@ python snap.py
 ```bash
 python tools/check_undefined.py     # 未定义名（NameError 风险）必须 0
 python tools/audit_deadcode.py      # 零引用的死代码
+python tests/test_capture_probe.py  # 不需要图形界面
+python tests/test_capture_recovery.py  # Windows 慢窗口与编辑回归
 python tests/test_pen.py            # 功能自测
 python tests/test_pen_visual.py     # 像素级验证
 ```
