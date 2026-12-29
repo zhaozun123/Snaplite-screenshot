@@ -65,7 +65,22 @@ user32.GetWindowRect(app.hwnd_main, byref(rc))
 # ---------------------------------------------------------------- 1. 不再透明化
 print("\n-- 1. 开始截图时面板不许再被藏起来")
 before = ctypes.string_at(app.mn_bits, W * H * 4)
-app.start_capture()
+# 在离屏原图绘制已知洋红色背景，避免 runner 的壁纸刚好与面板同色。
+# 仍走实际的面板合成、整屏回读和马赛克取色路径，不改桌面或窗口。
+blend = app._blend_main_into_shot
+
+
+def blend_over_reference():
+    with snap.GFX(app.dc_shot) as gfx:
+        gfx.fill(0xFFFF00FF, 0, 0, app.vs[2], app.vs[3])
+    blend()
+
+
+app._blend_main_into_shot = blend_over_reference
+try:
+    app.start_capture()
+finally:
+    app._blend_main_into_shot = blend
 after = ctypes.string_at(app.mn_bits, W * H * 4)
 check("面板像素一帧都没动（没有提交透明帧）", before == after)
 check("main_blanked 为假", app.main_blanked is False, "实际 %r" % (app.main_blanked,))
@@ -86,8 +101,8 @@ if shot_px is not None and raw is not None:
     shot_px = ctypes.string_at(shot_px, vsw * vsh * 4)
     raw = ctypes.string_at(raw, vsw * vsh * 4)
 
-    # 面板左上角一块纯底色（避开标题、按钮、快捷键行）
-    bx, by = ox + app.px(18), oy + app.px(20)
+    # 面板按钮内侧，不会采到圆角半透明边缘
+    bx, by = ox + app.px(65), oy + app.px(65)
     bw, bh = app.px(24), app.px(10)
     d = 0
     for y in range(by, by + bh):
@@ -134,6 +149,7 @@ if shot_px is not None and raw is not None:
                     br += raw[o + 2]
                     bn += 1
             if bn:
+                check("背景色确实是预设的洋红", (br, bg, bb) == (255 * bn, 0, 255 * bn))
                 gap = max(abs(mr - br / bn), abs(mg - bg / bn), abs(mb - bb / bn))
                 check("取到的色与面板背后的壁纸明显不同", gap >= 12,
                       "差 %d（小于这个数说明可能又取到壁纸了）" % gap)
