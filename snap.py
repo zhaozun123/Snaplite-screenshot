@@ -12,7 +12,7 @@ SnapLite - 轻量截图工具
   · 常驻托盘；✕ 与 — 均为收进托盘，退出在托盘右键菜单
 
 代码结构：
-  单文件约 4700 行，顶层依次是：Win32 结构体与函数原型 → 配置 → 配色常量
+  snap.py 包含 Win32 结构体与函数原型、配置、配色常量；capture_probe.py 隔离窗口查询。
   → GFX（GDI+ 绘图封装）→ 屏幕抓取 → 悬停自动识别 → App（程序主体）。
   App 内部按职责分八段，搜「=== N.」可跳到每段开头，段目见 App 的类说明。
 """
@@ -29,6 +29,8 @@ from ctypes import (windll, byref, sizeof, POINTER, WINFUNCTYPE, Structure,
                     c_void_p, c_float, c_ubyte, c_short, c_wchar)
 
 import ctypes.wintypes as w
+
+from capture_probe import LatestProbe, contains, pick_region
 
 # GIL 切换周期从默认 5ms 压到 1ms。
 #
@@ -198,6 +200,10 @@ WM_CAPTURECHANGED = 0x0215
 WM_APP = 0x8000
 WM_TRAY = WM_APP + 1
 WM_GLASS_FRAME = WM_APP + 2       # 后台线程算好一帧，叫主线程贴上去
+WM_PROBE_READY = WM_APP + 3
+WM_CLOSE = 0x0010
+VK_F2 = 0x71
+TIMER_ELEMENT = 0x52
 
 # 玻璃底自动跟随桌面。两档节拍，理由见下面的实测数字。
 #
@@ -651,6 +657,7 @@ _proto(user32.GetClassNameW, [w.HWND, w.LPWSTR, c_int], c_int)
 _proto(user32.GetWindowRect, [w.HWND, POINTER(w.RECT)], w.BOOL)
 _proto(dwmapi.DwmGetWindowAttribute, [w.HWND, w.DWORD, c_void_p, w.DWORD], c_long)
 _proto(ole32.CoInitializeEx, [c_void_p, c_ulong], c_long)
+_proto(ole32.CoUninitialize, [], None)
 _proto(oleacc.AccessibleObjectFromPoint, [w.POINT, POINTER(c_void_p), POINTER(VARIANT)], c_long)
 
 # 文字输入框 / 控件子类化
@@ -1370,73 +1377,13 @@ def msaa_rect(sx, sy):
             pass
 
 
-class Probe(threading.Thread):
-    """后台线程查控件矩形。
+def _probe_ready(hwnd):
+    user32.PostMessageW(hwnd, WM_PROBE_READY, 0, 0)
 
-    为什么要单独开线程：某些程序的辅助功能接口会卡上好几秒，放在界面线程里
-    会把整个截图工具冻住。查不到就退回「按窗口」识别，功能不受影响。
 
-    只在**截图过程中**才有请求，但线程从程序启动就一直活着。所以这里绝不能
-    写成「睡 15ms 轮询」：那是 64 次/秒的空转唤醒，永远不停，静置时那点 CPU
-    几乎全是它 —— 更重要的是它让进程永远进不了深度空闲。改成事件驱动后，
-    没有请求时线程真的在等，一次都不醒。
-    """
-
-    def __init__(self):
-        """只初始化状态，线程在 start() 之后才真正跑起来"""
-        threading.Thread.__init__(self, daemon=True)
-        self._lock = threading.Lock()
-        self._req = None
-        self._res = None
-        self._seq = 0
-        self._wake = threading.Event()
-        self.ready = False
-
-    def request(self, sx, sy):
-        """投一次查询，返回递增序号（用来丢掉过期结果）"""
-        with self._lock:
-            self._seq += 1
-            self._req = (sx, sy, self._seq)
-        self._wake.set()
-        return self._seq
-
-    def latest(self):
-        """取最近一次查询结果，格式 (矩形或 None, 序号)"""
-        with self._lock:
-            return self._res
-
-    def run(self):
-        """线程主循环：等到有请求才查一次 UI 元素矩形，其余时间在休眠。
-
-        查不到不算错，调用方会退回「按窗口」识别。
-
-        `wait(1.0)` 那 1 秒是兜底，不是轮询：万一哪天 request 里漏了 set，
-        最多晚 1 秒也能自己醒过来，不会把线程永久卡死。正常路径下每秒 0 次
-        唤醒（有请求时立刻醒）。"""
-        try:
-            ole32.CoInitializeEx(None, 2)      # STA
-            self.ready = True
-        except Exception:
-            return
-        while True:
-            self._wake.wait(1.0)
-            self._wake.clear()
-            # 一次唤醒把排队的请求做完：鼠标拖得快时可能连着投了好几次，
-            # 只做最新的那次就行，旧的已经被更新的位置取代了。
-            while True:
-                with self._lock:
-                    item = self._req
-                    self._req = None
-                if item is None:
-                    break
-                rect = None
-                try:
-                    rect = msaa_rect(item[0], item[1])
-                except Exception:
-                    rect = None
-                with self._lock:
-                    self._res = (rect, item[2])
-
+def _capture_log(message):
+    # 不记录窗口标题、进程、屏幕像素、按键或剪贴板内容。
+    _write_log(LOG_FILE, "%s  capture %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), message))
 
 
 # ============================================================ 主程序
@@ -1526,9 +1473,7 @@ class App:
         self.rec_err = False
 
     def _init_capture_state(self):
-        """截图流程状态 + 自动识别。
-
-        Probe 是一个后台线程，启动后一直活着，靠 latest() 取最新识别结果。"""
+        """截图状态和两个互不等待的工作线程。"""
         self.shot_buf = None
         self.shot_raw = None
         self.sel = None
@@ -1545,14 +1490,17 @@ class App:
         # 自动识别（窗口 / 控件）
         self.auto_rect = None
         self.auto_src = ""
-        self.win_hwnd = None
-        self.elem_rect = None
-        self.probe = Probe()
-        self.probe.start()
-        self.probe_applied = 0
-        self.probe_t = 0.0
-        self.probe_pt = (0, 0)
+        self.auto_enabled = True
+        self.window_rect = None
+        self.saving = False
         self.mypid = windll.kernel32.GetCurrentProcessId()
+        self.window_probe = LatestProbe(
+            lambda x, y: window_at(x, y, self.mypid), _probe_ready)
+        self.probe = LatestProbe(msaa_rect, _probe_ready,
+                                 lambda: ole32.CoInitializeEx(None, 2) >= 0,
+                                 ole32.CoUninitialize)
+        self.window_probe.start()
+        self.probe.start()
 
     def _init_anno_state(self):
         """标注数据本身 + 撤销/重做栈 + 当前选中与拖动目标。
@@ -4358,27 +4306,46 @@ class App:
 
         外面包一层异常兜底：中途任何一步失败都要把界面复原，不能把主窗口
         永久留在透明帧上 —— 1.1.0 就有这个 bug，截图失败后界面再也回不来。"""
-        if self.capturing:
+        if self.saving:
             return
-        # 拖动中途被热键打断时，鼠标捕获还挂在主窗口上 —— 不先收尾的话，
-        # 遮罩收不到鼠标（框选失效），主界面还会继续跟着光标跑。
-        self._end_main_drag()
-        # 截图要独占抓屏：线程还在抓的话，两边都会把自己标成「抓屏排除」
-        # 再各自恢复，遮罩和缩略图都可能拍不到面板。先把它停干净再开工。
-        self._stop_glass_live()
-        self.capturing = True
+        started = time.monotonic()
         try:
+            if self.capturing:
+                # 已有截图被别的窗口挡住时再次按热键，保留原来的选区和标注。
+                if self.hwnd_overlay:
+                    self._activate_overlay()
+                    self._raise_tool()
+                return
+            self._end_main_drag()
+            self._stop_glass_live()
+            self.capturing = True
             self._begin_capture()
-        except Exception as e:
-            # 这里一旦漏出去，异常会被窗口过程吞掉，而 capturing 停在 True、
-            # 主窗口还停在“已提交全透明帧”的状态 —— 界面直接消失，热键也
-            # 再也唤不出来，只能重启。所以必须自己兜住并复原。
-            dbg("start_capture failed: %r" % (e,))
+            elapsed = time.monotonic() - started
+            if elapsed > 0.35:
+                _capture_log("slow start %.0fms" % (elapsed * 1000))
+        except Exception as exc:
+            _capture_log("start failed %r" % exc)
             self._abort_capture()
+            self._balloon("截图未启动", "无法抓取桌面或显示遮罩，请重试。")
+
+    def _activate_overlay(self):
+        hwnd = self.hwnd_overlay
+        if not hwnd or not self._present_overlay():
+            raise RuntimeError("UpdateLayeredWindow failed")
+        user32.ShowWindow(hwnd, SW_SHOWNA)
+        user32.SetWindowPos(hwnd, w.HWND(HWND_TOPMOST), 0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        if not user32.IsWindowVisible(hwnd):
+            raise RuntimeError("overlay invisible")
+        user32.SetForegroundWindow(hwnd)
+        user32.SetFocus(hwnd)
+        if user32.GetFocus() != hwnd:
+            _capture_log("overlay focus unavailable")
 
     def _abort_capture(self):
         """截图流程中途失败时复原，让程序回到「可以直接再截一次」的状态。"""
         self.main_rect = None
+        self._cancel_probes()
         try:
             if self.hwnd_overlay:
                 user32.DestroyWindow(self.hwnd_overlay)
@@ -4465,12 +4432,7 @@ class App:
         self.undo_stack = []
         self.redo_stack = []
         self.drag_snap = None
-        self.auto_rect = None
-        self.auto_src = ""
-        self.win_hwnd = None
-        self.elem_rect = None
-        self.probe_applied = 0
-        self.probe_t = 0.0
+        self._cancel_probes()
 
         vsx, vsy, vsw, vsh = self.vs
         self.hwnd_overlay = user32.CreateWindowExW(
@@ -4479,30 +4441,26 @@ class App:
         if not self.hwnd_overlay:
             raise RuntimeError("overlay window create failed")
         # 先把整帧合成好，再用 UpdateLayeredWindow 一次性呈现 → 无白屏/黑屏过渡帧
-        cx, cy = vsw // 2, vsh // 2
-        self.mouse = (cx, cy)
-        self._update_auto(cx, cy)
+        cursor = w.POINT()
+        if user32.GetCursorPos(byref(cursor)):
+            self.mouse = (cursor.x - vsx, cursor.y - vsy)
+        else:
+            self.mouse = (vsw // 2, vsh // 2)
         self._compose_overlay(vsw, vsh)
-        self._present_overlay()
-        user32.ShowWindow(self.hwnd_overlay, SW_SHOWNA)
-        user32.SetForegroundWindow(self.hwnd_overlay)
-        user32.SetFocus(self.hwnd_overlay)
-        # 主界面这里**不再**提 Z 序：它现在是全透明的一帧，画面由遮罩里的
-        # 副本负责。以前为了让主界面一直亮着把它顶到遮罩之上，结果不管有没有
-        # 框到它都是置顶的（不会变灰），而且之后任何一次 Z 序重排（展开工具条
-        # 选项排、点遮罩…）都可能把它压到整屏遮罩下面 —— 看起来就是“主界面
-        # 莫名消失”，取消截图才回来。
+        self._activate_overlay()
+        # 先显示，再异步识别。即便对方窗口挂起，拖选和 Esc 也不依赖识别。
+        self._update_auto(*self.mouse)
 
     def _present_overlay(self):
         """把 dc_back 的内容原子提交到分层窗口（ULW_OPAQUE，不涉及 alpha 通道）"""
         if not (self.hwnd_overlay and self.dc_back):
-            return
+            return False
         pt_dst = w.POINT(self.vs[0], self.vs[1])
         size = w.SIZE(self.vs[2], self.vs[3])
         pt_src = w.POINT(0, 0)
-        user32.UpdateLayeredWindow(self.hwnd_overlay, self.hdc_screen,
-                                   byref(pt_dst), byref(size), self.dc_back,
-                                   byref(pt_src), 0, None, 0x00000001)  # ULW_OPAQUE
+        return bool(user32.UpdateLayeredWindow(
+            self.hwnd_overlay, self.hdc_screen, byref(pt_dst), byref(size),
+            self.dc_back, byref(pt_src), 0, None, 0x00000001))
 
     # ---------- 离屏缓冲
     def _build_capture_buffers(self):
@@ -4523,14 +4481,25 @@ class App:
 
         sdc = user32.GetDC(None)
         self.hdc_screen = sdc
+        if not sdc or vsw <= 0 or vsh <= 0:
+            raise RuntimeError("invalid screen DC or dimensions")
         for name in ("shot", "dim"):
             dc = gdi32.CreateCompatibleDC(sdc)
-            bmp = gdi32.CreateCompatibleBitmap(sdc, vsw, vsh)
-            old = gdi32.SelectObject(dc, bmp)
             setattr(self, "dc_" + name, dc)
+            bmp = gdi32.CreateCompatibleBitmap(sdc, vsw, vsh)
             setattr(self, "bmp_" + name, bmp)
+            if not dc or not bmp:
+                raise RuntimeError("cannot allocate " + name)
+            old = gdi32.SelectObject(dc, bmp)
+            if not old:
+                raise RuntimeError("cannot select " + name)
             setattr(self, "dc_" + name + "_old", old)
-        gdi32.BitBlt(self.dc_shot, 0, 0, vsw, vsh, sdc, vsx, vsy, SRCCOPY)
+        started = time.monotonic()
+        if not gdi32.BitBlt(self.dc_shot, 0, 0, vsw, vsh, sdc, vsx, vsy, SRCCOPY):
+            raise RuntimeError("desktop BitBlt failed")
+        elapsed = time.monotonic() - started
+        if elapsed > 0.2:
+            _capture_log("slow BitBlt %.0fms" % (elapsed * 1000))
         # 抓的这一刻面板要么被「抓屏排除自己」、要么是全透明帧，所以这块本来是
         # 桌面本身；把面板像素补回来，遮罩上它才像桌面上一个普通窗口
         self._blend_main_into_shot()
@@ -4551,9 +4520,10 @@ class App:
         dc_back = gdi32.CreateCompatibleDC(sdc)
         old_back = gdi32.SelectObject(dc_back, bmp_back)
         self.dc_back, self.bmp_back, self.dc_back_old = dc_back, bmp_back, old_back
-
-        # 预先合成“原图 + 变暗”，每帧只需一次 BitBlt
-        gdi32.BitBlt(self.dc_dim, 0, 0, vsw, vsh, self.dc_shot, 0, 0, SRCCOPY)
+        if not (bmp_back and bits and dc_back and old_back):
+            raise RuntimeError("cannot allocate overlay DIB")
+        if not gdi32.BitBlt(self.dc_dim, 0, 0, vsw, vsh, self.dc_shot, 0, 0, SRCCOPY):
+            raise RuntimeError("dim layer BitBlt failed")
         with GFX(self.dc_dim) as g:
             g.fill(0x9A000000, 0, 0, vsw, vsh)
 
@@ -4611,57 +4581,51 @@ class App:
         self.tb_glass_key = None
 
     # ---------- 自动识别
-    def _request_probe(self, sx, sy, force=False):
-        """限流地请求控件识别：换了窗口、或移动超过 70px 才重查一次。
+    def _cancel_probes(self):
+        if self.hwnd_overlay:
+            user32.KillTimer(self.hwnd_overlay, TIMER_ELEMENT)
+        self.window_probe.cancel()
+        self.probe.cancel()
+        self.window_rect = self.auto_rect = None
+        self.auto_src = ""
 
-        不这么限的话，鼠标一动就几百次 COM 调用，界面直接卡住。"""
-        now = time.time()
-        dx = abs(sx - self.probe_pt[0])
-        dy = abs(sy - self.probe_pt[1])
-        if force or now - self.probe_t > 0.18 or dx + dy > self.px(70):
-            self.probe_t = now
-            self.probe_pt = (sx, sy)
-            self.probe.request(sx, sy)
+    def _can_probe(self):
+        return (self.auto_enabled and self.capturing and self.hwnd_overlay
+                and not self.sel and not self.drag_mode and not self.saving)
+
+    def _screen_point(self):
+        return self.vs[0] + self.mouse[0], self.vs[1] + self.mouse[1]
 
     def _update_auto(self, x, y):
-        """算出鼠标下要自动高亮的矩形（窗口 / 控件区域），坐标是遮罩内坐标"""
-        vsx, vsy = self.vs[0], self.vs[1]
-        sx, sy = vsx + x, vsy + y
-        hwnd, wr = window_at(sx, sy, self.mypid)
-        if hwnd != self.win_hwnd:
-            self.win_hwnd = hwnd
-            self.elem_rect = None
-            self._request_probe(sx, sy, force=True)
-        else:
-            self._request_probe(sx, sy)
+        """UI 线程只投递坐标，不调用外部窗口和辅助功能接口。"""
+        if not self._can_probe():
+            return
+        self.mouse = (x, y)
+        user32.KillTimer(self.hwnd_overlay, TIMER_ELEMENT)
+        self.probe.cancel()
+        self.window_rect = None
+        if not contains(self.auto_rect, self.mouse):
+            self.auto_rect, self.auto_src = None, ""
+        self.window_probe.request(self.hwnd_overlay, self._screen_point())
 
-        res = self.probe.latest()
-        if res and res[1] > self.probe_applied:
-            self.probe_applied = res[1]
-            self.elem_rect = res[0]
-
-        best, src = None, ""
-        if wr:
-            best, src = wr, "窗口"
-            er = self.elem_rect
-            if er:
-                inside = (er[0] >= wr[0] - 2 and er[1] >= wr[1] - 2
-                          and er[0] + er[2] <= wr[0] + wr[2] + 2
-                          and er[1] + er[3] <= wr[1] + wr[3] + 2)
-                ea = er[2] * er[3]
-                wa = float(wr[2] * wr[3]) or 1.0
-                contains = (er[0] <= sx < er[0] + er[2] and er[1] <= sy < er[1] + er[3])
-                # 只采纳"明显比窗口小的子区域"（图像、面板、按钮），
-                # 否则整块客户区会把窗口边框吃掉，反而不准
-                if (inside and contains and ea < wa * 0.62
-                        and er[2] >= self.px(24) and er[3] >= self.px(24)):
-                    best, src = er, "区域"
-
-        self.auto_src = src
-        if best:
-            self.auto_rect = (best[0] - vsx, best[1] - vsy, best[2], best[3])
-        else:
-            self.auto_rect = None
+    def _probe_ready(self):
+        if not self._can_probe():
+            return
+        hwnd, point = self.hwnd_overlay, self._screen_point()
+        window = self.window_probe.take(hwnd, point)
+        element = self.probe.take(hwnd, point)
+        if window is not None:
+            self.window_rect = window[1]
+            if self.window_rect:
+                # 鼠标停稳后才查控件。慢终端占住辅助功能线程也不阻塞窗口识别。
+                user32.SetTimer(hwnd, TIMER_ELEMENT, 110, None)
+        elif not element:
+            return
+        previous = self.auto_rect, self.auto_src
+        self.auto_rect, self.auto_src = pick_region(
+            self.window_rect, element, point, self.vs, self.px(24))
+        if previous != (self.auto_rect, self.auto_src):
+            self._redraw_overlay()
 
     # ================================================== 5. 遮罩合成与标注绘制
     def _compose_overlay(self, W, H):
@@ -4729,8 +4693,9 @@ class App:
                 if self.mode or self.sel_shape is not None:
                     self._draw_tip(g, W, self._mode_tip())
             else:
-                self._draw_tip(g, W, self._mode_tip() if self.mode else
-                               "移动鼠标自动识别窗口/区域   ·   拖动自由框选   ·   Esc 取消")
+                tip = ("自动识别   ·   拖动框选   ·   F2 切换手动   ·   Esc 取消"
+                       if self.auto_enabled else "手动框选   ·   F2 开启自动识别   ·   Esc 取消")
+                self._draw_tip(g, W, self._mode_tip() if self.mode else tip)
                 mx, my = self.mouse
                 g.line(0x55FFFFFF, 1, mx, 0, mx, H)
                 g.line(0x55FFFFFF, 1, 0, my, W, my)
@@ -5134,6 +5099,24 @@ class App:
 
         以前这里是 317 行的巨型 if 链，想改「拖选区」得先通读全文；现在
         「一次鼠标动作 = 一个方法」，改哪段看哪个方法就行。"""
+        if msg == WM_CLOSE:
+            self._cancel_capture()
+            return 0
+        if msg == WM_PROBE_READY:
+            self._probe_ready()
+            return 0
+        if msg == WM_TIMER and wp == TIMER_ELEMENT:
+            user32.KillTimer(hwnd, TIMER_ELEMENT)
+            if self._can_probe() and self.window_rect:
+                self.probe.request(hwnd, self._screen_point())
+            return 0
+        if msg == WM_KEYDOWN and wp == VK_F2 and not self.sel and not self.drag_mode:
+            if not (lp & (1 << 30)):
+                self.auto_enabled = not self.auto_enabled
+                self._cancel_probes()
+                self._update_auto(*self.mouse)
+                self._redraw_overlay()
+            return 0
         if msg == 0x8002:                    # 重建工具条（选项排展开/收起）
             if self.sel:
                 self._show_tool()
@@ -5244,14 +5227,22 @@ class App:
             if self._hit_shape(x, y) is not None:
                 if self.hcur_move:
                     user32.SetCursor(self.hcur_move)
+            if self.sel:
+                # 已完成框选时，移动鼠标只改光标，无须重算识别或重画整屏。
+                return
+            previous = self.auto_rect
             self._update_auto(x, y)
+            if previous and self.auto_rect == previous:
+                return
         self._redraw_overlay()
         return
 
     def _ov_down(self, x, y):
         """鼠标左键按下：按当前模式决定是「画一笔」还是「开始拖」。"""
         self._raise_tool()          # 点击遮罩时保证工具条不被压到下面
-        self.drag_snap = self._snap()      # 动作前的状态（拖动/绘制结束后入撤销栈）
+        if not self.sel and not contains(self.auto_rect, (x, y)):
+            self.auto_rect = None
+        self.drag_snap = self._snap()      # 动作前快照
 
         # ① 选中箭头的端点优先：拖端点 = 改方向 / 改长度
         cur = self.sel_shape
@@ -5573,6 +5564,7 @@ class App:
 
     def _close_overlay(self):
         """销毁遮罩、释放缓冲，并把主窗口的内容画回来"""
+        self._cancel_probes()
         if self.hwnd_overlay:
             user32.DestroyWindow(self.hwnd_overlay)
             self.hwnd_overlay = None
@@ -5584,9 +5576,7 @@ class App:
         self.drag_handle = None
         self.drag_end = 0
         self.sel0 = None
-        self.auto_rect = None
-        self.win_hwnd = None
-        self.elem_rect = None
+
         self.shapes = []
         self.sel_shape = None
         self.mode = None
@@ -6399,7 +6389,8 @@ class App:
                     self.sel_shape = None
                     self.shapes = []
                     self.mode = None
-                    self.auto_rect = None
+                    self._cancel_probes()
+                    self._update_auto(*self.mouse)
                     # 撤销栈也要清：否则 Ctrl+Z 能把上一轮的标注
                     # 整批拉回到新选区里（坐标还是旧的，看着像乱码）
                     self.undo_stack.clear()
@@ -6502,7 +6493,20 @@ class App:
         self._show_tool()
 
     def _action_save(self):
-        """另存为 PNG"""
+        """保存时防止热键把隐藏的遮罩提到对话框之前。"""
+        if self.saving:
+            return
+        self.saving = True
+        try:
+            self._save_png()
+        except Exception as exc:
+            _capture_log("save failed %s" % type(exc).__name__)
+            self._restore_after_dialog()
+            self._balloon("保存失败", "截图仍在，可重试或复制。")
+        finally:
+            self.saving = False
+
+    def _save_png(self):
         buf, ww, hh = self._render_result()
         if not buf:
             return
@@ -6803,6 +6807,8 @@ class App:
 
     def quit(self):
         """退出：注销热键、移除托盘图标、卸钩子、释放全部缓冲"""
+        self.window_probe.stop()
+        self.probe.stop()
         # 先把活跃档线程收掉，否则它可能正在用马上要释放的缓冲和窗口
         try:
             self._stop_glass_live()

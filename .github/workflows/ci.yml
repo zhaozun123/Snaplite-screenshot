@@ -44,6 +44,9 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: 慢窗口、遮罩丢失与重新截图
+        run: python tests/test_capture_recovery.py
+
       - name: 画笔链路测试
         run: python tests/test_pen.py
 
