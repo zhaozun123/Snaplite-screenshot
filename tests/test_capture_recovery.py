@@ -77,6 +77,78 @@ class CaptureRecovery(unittest.TestCase):
         a._on_overlay(a.hwnd_overlay, snap.WM_CLOSE, 0, 0)
         self.assertFalse(a.capturing)
 
+    def test_edit_history_and_interrupted_gestures(self):
+        a = self.app
+        a.start_capture()
+        hwnd = a.hwnd_overlay
+
+        def send(msg, x, y):
+            a._on_overlay(hwnd, msg, 0, (y << 16) | x)
+
+        send(snap.WM_LBUTTONDOWN, 40, 50)
+        send(snap.WM_LBUTTONUP, 440, 350)
+        self.assertEqual(a.sel, (40, 50, 400, 300))
+        a.shapes = [dict(t="pen", pts=[(70, 80)], w=4, color=1)]
+        original = a._snap()
+        send(snap.WM_LBUTTONDOWN, 180, 180)
+        send(snap.WM_LBUTTONUP, 210, 195)
+        moved = a._snap()
+        self.assertEqual(a.sel, (70, 65, 400, 300))
+        self.assertEqual(a.shapes[0]["pts"], [(100, 95)])
+        a._undo()
+        self.assertEqual(a._snap(), original)
+        a._redo()
+        self.assertEqual(a._snap(), moved)
+        send(snap.WM_LBUTTONDOWN, 470, 365)
+        send(snap.WM_LBUTTONUP, 450, 305)
+        self.assertEqual(a.sel, (70, 65, 380, 240))
+        a._undo()
+        self.assertEqual(a._snap(), moved)
+        a._begin_mode("pen")
+        send(snap.WM_LBUTTONDOWN, 150, 150)
+        send(snap.WM_MOUSEMOVE, 190, 180)
+        a._on_overlay(hwnd, snap.WM_CAPTURECHANGED, 0, 0)
+        self.assertIsNone(a.pending)
+        self.assertEqual(a._snap(), moved)
+        a._redo()
+        self.assertEqual(a.sel, (70, 65, 380, 240))
+
+    def test_ellipse_handles_and_width(self):
+        a = self.app
+        a.start_capture()
+        a.sel = (30, 30, 500, 400)
+        a._begin_mode("ellipse")
+        a.pen_width = 0
+        a._ov_down(100, 120)
+        a._ov_move(320, 280)
+        a._ov_up()
+        a.sel_shape = a.shapes[0]
+        a._ov_down(320, 280)
+        self.assertEqual(a.drag_mode, "box_resize")
+        a._ov_move(360, 300)
+        a._ov_up()
+        a._ov_down(230, 120)
+        a._ov_move(250, 100)
+        a._ov_up()
+        self.assertEqual(a._shape_origin(a.shapes[0]), (100, 100, 360, 300))
+        self.assertEqual(len(a.shapes), 1)
+        name, x, y, width, height = next(r for r in a._tool_layout()[2] if r[0] == "@penw2")
+        a._on_tool(a.hwnd_tool, snap.WM_LBUTTONUP, 0,
+                   (int(y + height / 2) << 16) | int(x + width / 2))
+        self.assertEqual(a.shapes[0]["w"], a.px(snap.PEN_WIDTHS[2]))
+        a._undo()
+        self.assertEqual(a.shapes[0]["w"], a.px(snap.PEN_WIDTHS[0]))
+
+    def test_mosaic_incremental(self):
+        points = []
+        grid = snap.MosaicGrid()
+        with patch.object(grid, "_extend", wraps=grid._extend) as extend:
+            for i in range(80):
+                points.append((i * 4, (i * 11) % 63))
+                cells = grid.cells(points, 12, 20)
+                self.assertEqual(cells, snap.MosaicGrid().cells(points, 12, 20))
+                self.assertEqual(extend.call_args[0][1], i)
+
     def test_selection_stops_idle_work(self):
         a = self.app
         a.start_capture()

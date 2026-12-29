@@ -528,36 +528,32 @@ print("\n=== 10. 控件探测线程必须是事件驱动，不能轮询 ===")
 # 就是 64 次/秒的空转唤醒，永远不停 —— 静置时那点 CPU 几乎全是它，更要紧的是
 # 进程因此永远进不了深度空闲（笔记本上就是白耗电）。
 _calls = [0]
-_orig_msaa = snap.msaa_rect
 
 
 def _count_msaa(x, y):
     _calls[0] += 1
-    return None
+    return x, y, 32, 32
 
 
-snap.msaa_rect = _count_msaa
+_p = snap.LatestProbe(_count_msaa, lambda target: None)
+_p.start()
 try:
-    _p = snap.Probe()
-    _p.start()
     time.sleep(1.2)
     check("空闲 1.2 秒一次查询都没发（不是轮询）", _calls[0] == 0,
           "实际 %d 次" % _calls[0])
-    _seq = _p.request(600, 400)
+    _p.request(1, (600, 400))
     time.sleep(0.3)
     check("有请求时立刻醒来做一次", _calls[0] == 1, "实际 %d 次" % _calls[0])
-    _r = _p.latest()
-    check("结果带正确序号", bool(_r) and _r[1] == _seq,
-          "%s vs %s" % (_r, _seq))
-    # 连投多次只做最新那次：鼠标快速划过时不要积压一队过期的查询
+    _r = _p.take(1, (600, 400), 2)
+    check("返回当前请求的查询结果", _r == (600, 400, 32, 32), str(_r))
     for _i in range(6):
-        _seq2 = _p.request(700 + _i * 10, 400)
+        _p.request(1, (700 + _i * 10, 400))
     time.sleep(0.4)
-    _r2 = _p.latest()
-    check("连投 6 次只留最新结果", bool(_r2) and _r2[1] == _seq2,
-          "%s vs %s" % (_r2, _seq2))
+    _r2 = _p.take(1, (750, 400), 2)
+    check("连投 6 次只留最新结果", _r2 == (750, 400, 32, 32), str(_r2))
 finally:
-    snap.msaa_rect = _orig_msaa
+    _p.stop()
+    _p.join(2)
 
 print("\n=== 11. 圆角遮罩：覆盖率必须是「面积积分」而不是几档台阶 ===")
 _R = int(round(app.RADIUS))

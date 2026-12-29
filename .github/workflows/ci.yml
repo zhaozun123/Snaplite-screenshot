@@ -21,7 +21,7 @@ jobs:
 
       - name: 语法编译检查
         run: |
-          python -m py_compile snap.py capture_probe.py
+          python -m py_compile snap.py capture_probe.py editing.py
           python tests/test_capture_probe.py
 
       - name: 未定义名检查（symtable，精确）
@@ -105,7 +105,7 @@ jobs:
   build:
     name: 打包 exe
     runs-on: windows-latest
-    needs: static
+    needs: [static, functional]
     steps:
       - uses: actions/checkout@v4
 

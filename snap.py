@@ -31,6 +31,7 @@ from ctypes import (windll, byref, sizeof, POINTER, WINFUNCTYPE, Structure,
 import ctypes.wintypes as w
 
 from capture_probe import LatestProbe, contains, pick_region
+from editing import MosaicGrid, box_handles, resize_box, snapshot
 
 # GIL 切换周期从默认 5ms 压到 1ms。
 #
@@ -70,7 +71,7 @@ if getattr(sys, "frozen", False):
 else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 APP_NAME = "SnapLite"
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.1-r1"
 APP_TITLE = "%s %s" % (APP_NAME, APP_VERSION)
 
 DEBUG = bool(os.environ.get("SNAPLITE_DEBUG"))
@@ -538,6 +539,7 @@ SetProcessDpiAwarenessContext = _lazy_proto(
 _proto(user32.SetProcessDPIAware, [], w.BOOL)
 _proto(user32.GetCursorPos, [POINTER(w.POINT)], w.BOOL)
 _proto(user32.SetCapture, [w.HWND], w.HWND)
+_proto(user32.GetCapture, [], w.HWND)
 _proto(user32.WindowFromPoint, [w.POINT], w.HWND)
 _proto(user32.SetWindowRgn, [w.HWND, w.HANDLE, w.BOOL], c_int)
 _proto(user32.SetLayeredWindowAttributes, [w.HWND, w.DWORD, c_ubyte, w.DWORD], w.BOOL)
@@ -804,7 +806,7 @@ TB_ITEMS = (("reselect", "重选"), ("pen", "画笔"), ("mosaic", "马赛克"),
 # 加进这里，否则 _on_tool 认不出它，会掉进兜底分支（曾导致点方框直接取消截图）。
 ANNO_KINDS = ("pen", "mosaic", "arrow", "rect", "ellipse")
 
-# 方框 / 圆形：拖动两个对角画出来；选中后拖四角改大小
+# 方框 / 圆形：拖动两个对角画出来；选中后拖手柄改大小
 BOX_HANDLE_R = 5          # 角上手柄半径
 BOX_HIT_TOL = 7           # 点到边框多近算选中
 BOX_MIN_SIZE = 6          # 小于这个尺寸当作误点，不落笔
@@ -1476,13 +1478,7 @@ class App:
         """截图状态和两个互不等待的工作线程。"""
         self.shot_buf = None
         self.shot_raw = None
-        self.sel = None
-        self.dragging = False
-        self.drag_mode = None          # None / "new" / "move" / "resize"
-        self.drag_handle = None
-        self.sel0 = None               # 拖动开始时的选区
-        self.press_pt = None
-        self.press_moved = False
+
         self.mouse = (0, 0)
         self.capturing = False
         self.main_was_visible = False
@@ -1507,21 +1503,27 @@ class App:
 
         这里只存「画的是什么」；渲染缓存（_mos_cache / _cells_cache）在
         _init_surfaces 里，两者不要混。"""
-        self.shapes = []               # [{t:"pen"|"mosaic"|"arrow"|"rect"|"ellipse", ...}]
-        self.mode = None               # None / "pen" / "mosaic" / "arrow" / "rect" / "ellipse"
-        self.pending = None            # 拖动中的临时标注
-        self.draw_start = None
+        self._reset_editor()
         self.anno_color = 0            # ANNO_COLORS 下标：红蓝绿黄白黑灰（画笔用前六色）
         self.pen_width = 1             # PEN_WIDTHS 下标：细/中/粗
         self.mosaic_brush = 1          # MOSAIC_BRUSHES 下标：细/中/粗
         self.mosaic_block = 1          # MOSAIC_BLOCKS 下标：小/中/大
-        self.undo_stack = []           # 标注快照栈（多级撤销 / 重做）
+
+    def _clear_gesture(self):
+        self.dragging = self.press_moved = False
+        self.drag_mode = self.drag_handle = self.press_pt = None
+        self.sel0 = self.shape0 = self.drag_snap = None
+        self.drag_end = 0
+        self.pending = self.draw_start = None
+
+    def _reset_editor(self):
+        """切换截图和重选时统一清理手势、选区与历史，保留画笔偏好。"""
+        self._clear_gesture()
+        self.sel = self.sel_shape = self.mode = None
+        self.shapes = []
+        self.undo_stack = []
         self.redo_stack = []
-        self.drag_snap = None          # 本次拖动按下时的快照
-        self.nudge_t = 0.0             # 方向键微调的时间戳（连续微调算一步撤销）
-        self.sel_shape = None          # 当前选中的标注（箭头，可拖动 / 改样式）
-        self.shape0 = None
-        self.drag_end = 0              # 箭头端点拖动：1=起点 2=终点
+        self.nudge_t = float("-inf")
 
     def _init_surfaces(self):
         """离屏缓冲（消除闪烁的关键）、马赛克缓存、鼠标 hover 状态。
@@ -1537,7 +1539,7 @@ class App:
         self._excl_ok = None           # 能否「抓屏时排除自己」（见 _can_exclude_from_capture）
         self._excl_owner = None        # 现在这个属性挂在谁名下（见 _excl_acquire）
         self._mos_cache = {}           # 马赛克块的平均色缓存（每次截图重置）
-        self._cells_cache = {}         # 马赛克笔迹覆盖的网格（见 _stroke_cells）
+        self._cells_cache = MosaicGrid()
 
         # 交互 hover 状态
         self.hover_main = None
@@ -4346,6 +4348,7 @@ class App:
         """截图流程中途失败时复原，让程序回到「可以直接再截一次」的状态。"""
         self.main_rect = None
         self._cancel_probes()
+        self._reset_editor()
         try:
             if self.hwnd_overlay:
                 user32.DestroyWindow(self.hwnd_overlay)
@@ -4418,20 +4421,7 @@ class App:
                    user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
 
         self._build_capture_buffers()
-        self.sel = None
-        self.dragging = False
-        self.drag_mode = None
-        self.drag_handle = None
-        self.sel0 = None
-        self.press_pt = None
-        self.press_moved = False
-        self.shapes = []
-        self.sel_shape = None
-        self.mode = None
-        self.drag_end = 0
-        self.undo_stack = []
-        self.redo_stack = []
-        self.drag_snap = None
+        self._reset_editor()
         self._cancel_probes()
 
         vsx, vsy, vsw, vsh = self.vs
@@ -4575,7 +4565,7 @@ class App:
         self._release_screen_dc()
         self.shot_raw = None
         self._mos_cache = {}
-        self._cells_cache = {}
+        self._cells_cache = MosaicGrid()
         # 玻璃底取自这套缓冲，缓冲一换就必须作废
         self.tb_glass = None
         self.tb_glass_key = None
@@ -4709,14 +4699,14 @@ class App:
         if self.mode == "arrow":
             return "拖动画箭头   ·   选中后拖两端可改方向 / 长度   ·   Esc 退出"
         if self.mode == "rect":
-            return "拖动画方框   ·   选中后拖四角改大小   ·   上排可切颜色 / 线宽   ·   Esc 退出"
+            return "拖动画方框   ·   选中后拖手柄改大小   ·   上排可切颜色 / 线宽   ·   Esc 退出"
         if self.mode == "ellipse":
-            return "拖动画圆形   ·   选中后拖四角改大小   ·   上排可切颜色 / 线宽   ·   Esc 退出"
+            return "拖动画圆形   ·   选中后拖手柄改大小   ·   上排可切颜色 / 线宽   ·   Esc 退出"
         if self.sel_shape is not None:
             if self.sel_shape.get("t") == "arrow":
                 return "拖端点改方向 · 拖线身整体移动 · 方向键微调 · Delete 删除"
             if self.sel_shape.get("t") in ("rect", "ellipse"):
-                return "拖四角改大小 · 拖边框整体移动 · 方向键微调 · Delete 删除"
+                return "拖手柄改大小 · 拖边框整体移动 · 方向键微调 · Delete 删除"
             return "拖动标注移动位置 · 方向键微调 · Delete 删除"
         return "拖动空白重新框选   ·   单击标注可选中   ·   Esc 取消"
 
@@ -4795,55 +4785,10 @@ class App:
             g.line(color, w, x1 + ox, y1 + oy, x2 + ox, y2 + oy, 2)
 
     def _stroke_cells(self, sh):
-        """笔刷马赛克覆盖到的顶点单元集合（屏幕坐标对齐网格），带缓存。
-
-        缓存不放在标注字典里，而是放在 App 的 _cells_cache —— 标注字典只存
-        「画的是什么」，撤销快照、平移、改色都不用再记得去清缓存，也就不会
-        出现「清了这里忘了那里」导致的马赛克错位。
-
-        命中条件用「pts 列表本身（同一个对象）+ 点数 + 块大小 + 半径」：
-        画的过程中是往同一个列表 append（点数变），平移是换成一个新列表
-        （对象变），两种情况都会自然失效。命中时还比对 `is`，所以即使
-        列表被回收、id 被别的对象复用，也不会读到别人的结果。"""
-        blk = max(4, sh.get("blk") or self._mosaic_blk())
-        pts = sh.get("pts") or []
-        r = max(2.0, sh.get("r") or self._mosaic_r())
-        ck = (id(pts), len(pts), blk, r)
-        hit = self._cells_cache.get(ck)
-        if hit is not None and hit[0] is pts:
-            return hit[1]
-        rr = r * r
-        cells = set()
-        step = max(1.0, blk * 0.45)
-
-        def add(cx, cy):
-            # 网格下标不能为负：负数会让后面的取色读到 buffer 尾部
-            # （Python 负索引回绕），取到屏幕底部的像素当平均色
-            gx0 = max(0, int((cx - r) // blk))
-            gx1 = max(0, int((cx + r) // blk))
-            gy0 = max(0, int((cy - r) // blk))
-            gy1 = max(0, int((cy + r) // blk))
-            for gy in range(gy0, gy1 + 1):
-                for gx in range(gx0, gx1 + 1):
-                    ddx = gx * blk + blk * 0.5 - cx
-                    ddy = gy * blk + blk * 0.5 - cy
-                    if ddx * ddx + ddy * ddy <= rr:
-                        cells.add((gx, gy))
-
-        for i, (px_, py_) in enumerate(pts):
-            add(px_, py_)
-            if i:
-                qx, qy = pts[i - 1]
-                seg = hypot(px_ - qx, py_ - qy)
-                k = int(seg / step)
-                for j in range(1, k):
-                    t = j / float(k)
-                    add(qx + (px_ - qx) * t, qy + (py_ - qy) * t)
-        # 缓存里同时存一份 pts 引用：只要这条还在，id 就不会被复用
-        if len(self._cells_cache) > 64:
-            self._cells_cache.clear()
-        self._cells_cache[ck] = (pts, cells)
-        return cells
+        """只对新增的笔迹段补算网格，位移后的新点列表独立计算。"""
+        return self._cells_cache.cells(sh.get("pts") or [],
+                                       max(4, sh.get("blk") or self._mosaic_blk()),
+                                       max(2.0, sh.get("r") or self._mosaic_r()))
 
     def _mosaic_color(self, gx, gy, blk):
         """一个马赛克块的颜色 = 该块内所有像素的平均色（真正的马赛克，而不是单点取色）。
@@ -4947,27 +4892,23 @@ class App:
         else:
             g.stroke_ellipse(color, w, x + ox, y + oy, ww, hh)
 
-    def _box_corners(self, sh, ox=0, oy=0):
-        """四角坐标：左上 / 右上 / 右下 / 左下（顺序和手柄编号一致）"""
-        x, y, ww, hh = self._box_rect(sh)
-        return ((x + ox, y + oy), (x + ww + ox, y + oy),
-                (x + ww + ox, y + hh + oy), (x + ox, y + hh + oy))
+    def _box_handles(self, sh, ox=0, oy=0):
+        return [(x + ox, y + oy) for x, y in box_handles(self._shape_origin(sh))]
 
     def _draw_box_handles(self, g, sh, ox=0, oy=0):
-        """画方框 / 圆形被选中时的四角手柄"""
+        """四角和四边中点。"""
         r = self.px(BOX_HANDLE_R)
-        for cx, cy in self._box_corners(sh, ox, oy):
+        for cx, cy in self._box_handles(sh, ox, oy):
             g.fill_round(0xFFFFFFFF, cx - r, cy - r, r * 2, r * 2, self.px(2))
             g.stroke_round(C_ACCENT, max(1.0, self.px(1.4)),
                            cx - r, cy - r, r * 2, r * 2, self.px(2))
 
     def _box_handle_at(self, sh, x, y):
-        """点在第几个角上：1..4，0 = 不在任何角上"""
+        """小图形的热区可能重叠，使用离鼠标最近的手柄。"""
         r = float(self.px(BOX_HANDLE_R + 5))
-        for i, (cx, cy) in enumerate(self._box_corners(sh)):
-            if hypot(x - cx, y - cy) <= r:
-                return i + 1
-        return 0
+        dist, handle = min((hypot(x - cx, y - cy), i)
+                           for i, (cx, cy) in enumerate(self._box_handles(sh), 1))
+        return handle if dist <= r else 0
 
     def _box_near(self, sh, x, y):
         """点是否落在边框附近的环带上（点中间空白不算选中，方便在里面继续画）"""
@@ -5136,10 +5077,19 @@ class App:
             self._ov_move(lo(lp), hi(lp))
             return 0
         if msg == WM_LBUTTONDOWN:
+            user32.SetCapture(hwnd)
             self._ov_down(lo(lp), hi(lp))
             return 0
         if msg == WM_LBUTTONUP:
-            self._ov_up()
+            if self.drag_snap is not None:
+                # 快速拖选可能只收到按下和松开，补采松开位置。
+                point = (lo(lp), hi(lp))
+                if point != self.mouse:
+                    self._ov_move(*point)
+                self._ov_up()
+            return 0
+        if msg == WM_CAPTURECHANGED:
+            self._cancel_gesture()
             return 0
         if msg == WM_LBUTTONDBLCLK:
             self._ov_dblclick(lo(lp), hi(lp))
@@ -5173,15 +5123,9 @@ class App:
                     and abs(x - self.press_pt[0]) + abs(y - self.press_pt[1]) > self.px(4)):
                 self.press_moved = True
                 if self.drag_mode == "new":
-                    # 开始拖新选区 = 放弃上一批标注。
-                    # 否则旧笔迹会被裁进新选区（位置错乱），保存时也会被一起烤进去。
-                    # 行为与「重选」按钮保持一致。
-                    self.sel = None
-                    if self.shapes or self.sel_shape is not None:
-                        self.shapes = []
-                        self.sel_shape = None
-                        self.undo_stack.clear()
-                        self.redo_stack.clear()
+                    # 松手确认新选区前保留历史，丢失鼠标捕获时可以回滚。
+                    self.sel = self.sel_shape = None
+                    self.shapes = []
             if self.drag_mode == "shape":
                 if self.sel_shape is not None and self.shape0:
                     self._move_shape(self.sel_shape, self.shape0,
@@ -5199,16 +5143,9 @@ class App:
             elif self.drag_mode == "box_resize":
                 sh = self.sel_shape
                 if sh is not None and self.shape0 and self.drag_end:
-                    # 对角固定，被拖的角跟着鼠标走
-                    x1, y1, x2, y2 = self.shape0
-                    bx, by = min(x1, x2), min(y1, y2)
-                    bw, bh = abs(x2 - x1), abs(y2 - y1)
-                    corners = ((bx, by), (bx + bw, by),
-                               (bx + bw, by + bh), (bx, by + bh))
-                    ax, ay = corners[(self.drag_end - 1 + 2) % 4]
-                    ex, ey = self._clamp_to_sel(x, y)
-                    sh["x1"], sh["y1"] = ax, ay
-                    sh["x2"], sh["y2"] = ex, ey
+                    coords = resize_box(self.shape0, self.drag_end,
+                                        self._clamp_to_sel(x, y), self.px(BOX_MIN_SIZE))
+                    sh["x1"], sh["y1"], sh["x2"], sh["y2"] = coords
                     self.press_moved = True
             elif self.drag_mode == "new":
                 if self.press_moved:
@@ -5243,6 +5180,8 @@ class App:
         if not self.sel and not contains(self.auto_rect, (x, y)):
             self.auto_rect = None
         self.drag_snap = self._snap()      # 动作前快照
+        self.mouse = (x, y)
+        self.nudge_t = float("-inf")
 
         # ① 选中箭头的端点优先：拖端点 = 改方向 / 改长度
         cur = self.sel_shape
@@ -5253,6 +5192,16 @@ class App:
                 self.press_pt = (x, y)
                 self.press_moved = False
                 return
+        if cur is not None and cur.get("t") in ("rect", "ellipse"):
+            handle = self._box_handle_at(cur, x, y)
+            if handle:
+                # 椭圆的角不在轮廓上，必须在轮廓命中检测之前处理手柄。
+                self.drag_mode, self.drag_end = "box_resize", handle
+                self.shape0 = self._shape_origin(cur)
+                self.press_pt = (x, y)
+                self.press_moved = False
+                return
+
 
         if self.mode == "pen":
             cx, cy = self._clamp_to_sel(x, y)
@@ -5293,7 +5242,7 @@ class App:
             self._redraw_overlay()
             return
         if self.mode in ("rect", "ellipse"):
-            # 点中同类形状 = 选中它（拖四角改大小 / 拖边框整体移动），否则画新的
+            # 点中同类形状 = 选中它（拖手柄改大小 / 拖边框整体移动），否则画新的
             sh = self._hit_shape(x, y)
             if sh is not None and sh.get("t") == self.mode:
                 self.sel_shape = sh
@@ -5346,10 +5295,31 @@ class App:
         self._redraw_overlay()
         return
 
+    def _finish_gesture(self):
+        self._clear_gesture()
+        if self.hwnd_overlay and user32.GetCapture() == self.hwnd_overlay:
+            user32.ReleaseCapture()
+
+    def _cancel_gesture(self):
+        if self.drag_snap is None:
+            return False
+        self.sel, self.shapes = self.drag_snap
+        self.sel_shape = None
+        self._finish_gesture()
+        self._redraw_overlay()
+        self._refresh_tool()
+        return True
+
     def _ov_up(self):
+        try:
+            self._commit_gesture()
+        finally:
+            self._finish_gesture()
+
+    def _commit_gesture(self):
         """鼠标左键抬起：把刚才那一笔落到 shapes 里，或结束一次拖动。"""
         if self.drag_mode in ("shape", "arrow_end", "box_resize"):
-            if self.press_moved:
+            if self.press_moved and self.drag_snap != (self.sel, self.shapes):
                 self._push_snap(self.drag_snap)     # 拖动完了才记一步撤销
             self.drag_mode = None
             self.drag_end = 0
@@ -5385,8 +5355,11 @@ class App:
         if self.mode:
             return
         was_new = (self.drag_mode == "new")
-        if self.drag_mode == "move" and self.press_moved:
-            self._push_snap(self.drag_snap)         # 选区带着标注一起移动，可撤销
+        if self.drag_mode in ("move", "resize") and self.sel != self.sel0:
+            self._push_snap(self.drag_snap)
+        if was_new and self.press_moved:
+            self.undo_stack.clear()
+            self.redo_stack.clear()
         self.dragging = False
         if not self.press_moved and was_new and self.auto_rect:
             # 没拖动 = 单击，直接采纳自动识别到的区域
@@ -5399,6 +5372,7 @@ class App:
             self.sel = self._clamp_sel(self.sel)
         if not self.sel or self.sel[2] < self.px(5) or self.sel[3] < self.px(5):
             self.sel = None
+            self._update_auto(*self.mouse)
             self._redraw_overlay()
             return
         self._redraw_overlay()
@@ -5414,6 +5388,8 @@ class App:
 
     def _ov_right(self):
         """右键：逐级退出 —— 退出模式 → 取消选中 → 删最后一笔 → 取消截图。"""
+        if self._cancel_gesture():
+            return
         if self.mode:
             self._leave_mode()
         elif self.sel_shape is not None:
@@ -5430,6 +5406,8 @@ class App:
 
     def _ov_escape(self):
         """Esc：同样逐级退出，与右键的顺序保持一致。"""
+        if self._cancel_gesture():
+            return
         if self.sel_shape is not None:
             self.sel_shape = None
             self._redraw_overlay()
@@ -5442,6 +5420,8 @@ class App:
 
     def _ov_key(self, wp):
         """其余按键：Delete 删标注、Ctrl+Z/Y 撤销重做、方向键微调。\n\n        返回 True 表示这个键已经被处理掉了，调用方不再往下传。"""
+        if self.drag_snap is not None:
+            return True
         ctrl = bool(user32.GetKeyState(VK_CONTROL) & 0x8000)
         shift = bool(user32.GetKeyState(VK_SHIFT) & 0x8000)
         if wp == 0x2E and self.sel_shape is not None:      # Delete
@@ -5463,12 +5443,14 @@ class App:
             step = self.px(10) if shift else 1
             dx = -step if wp == 0x25 else (step if wp == 0x27 else 0)
             dy = -step if wp == 0x26 else (step if wp == 0x28 else 0)
-            now = time.time()
-            if now - self.nudge_t > 0.8:
-                self._push_snap(self._snap())
+            now = time.monotonic()
+            origin = self._shape_origin(self.sel_shape)
+            before = self._snap() if now - self.nudge_t > 0.8 else None
+            self._move_shape(self.sel_shape, origin, dx, dy)
+            if self._shape_origin(self.sel_shape) == origin:
+                return True
+            self._push_snap(before)
             self.nudge_t = now
-            self._move_shape(self.sel_shape, self._shape_origin(self.sel_shape),
-                             dx, dy)
             self._redraw_overlay()
             return True
         return False
@@ -5565,24 +5547,12 @@ class App:
     def _close_overlay(self):
         """销毁遮罩、释放缓冲，并把主窗口的内容画回来"""
         self._cancel_probes()
+        self._reset_editor()
         if self.hwnd_overlay:
             user32.DestroyWindow(self.hwnd_overlay)
             self.hwnd_overlay = None
         self._release_capture_buffers()
         self.shot_buf = None
-        self.sel = None
-        self.dragging = False
-        self.drag_mode = None
-        self.drag_handle = None
-        self.drag_end = 0
-        self.sel0 = None
-
-        self.shapes = []
-        self.sel_shape = None
-        self.mode = None
-        self.undo_stack = []
-        self.redo_stack = []
-        self.drag_snap = None
         self.capturing = False
         self.main_rect = None
         # 「抓屏排除自己」是借来的，收工必须还 —— 否则从此以后微信/QQ 截图
@@ -5642,49 +5612,33 @@ class App:
         self._show_tool()
 
     def _snap(self):
-        """把标注列表拍成可比较、可回放的快照。
-
-        只存数据（t / 坐标 / 颜色…），不存任何渲染缓存 —— 缓存现在都放在
-        App 上，标注字典里已经没有任何下划线开头的键；这里跳过 `_` 开头
-        只是兜底，防止以后有人往里塞临时字段。"""
-        out = []
-        for sh in self.shapes:
-            d = {}
-            for k, v in sh.items():
-                if k.startswith("_"):
-                    continue
-                d[k] = list(v) if k == "pts" else v
-            out.append(d)
-        return out
+        return snapshot(self.sel, self.shapes)
 
     def _push_snap(self, snap):
         """把一份标注快照压进撤销栈。变化太小的不算一步（避免墨迹没干就占满栈）"""
         if snap is None:
             return
+        self.nudge_t = float("-inf")
         self.undo_stack.append(snap)
         if len(self.undo_stack) > 60:
             self.undo_stack.pop(0)
         self.redo_stack.clear()
 
-    def _undo(self):
-        """撤销一步（Ctrl+Z）"""
-        if not self.undo_stack:
+    def _restore_edit(self, source, target):
+        if not source or self.drag_snap is not None:
             return
-        self.redo_stack.append(self._snap())
-        self.shapes = self.undo_stack.pop()
+        target.append(self._snap())
+        self.sel, self.shapes = source.pop()
         self.sel_shape = None
+        self.nudge_t = float("-inf")
         self._redraw_overlay()
         self._refresh_tool()
 
+    def _undo(self):
+        self._restore_edit(self.undo_stack, self.redo_stack)
+
     def _redo(self):
-        """重做一步（Ctrl+Y）"""
-        if not self.redo_stack:
-            return
-        self.undo_stack.append(self._snap())
-        self.shapes = self.redo_stack.pop()
-        self.sel_shape = None
-        self._redraw_overlay()
-        self._refresh_tool()
+        self._restore_edit(self.redo_stack, self.undo_stack)
 
     def _sync_opts(self, sh):
         """把选中标注当前的样式同步到工具条（箭头 / 方框 / 圆形可选中）"""
@@ -5772,12 +5726,12 @@ class App:
     # ================================================== 7. 浮动工具条 —— 版式 / 毛玻璃 / 绘制 / 点击
     def _opt_visible(self):
         """是否需要显示选项排（第二排：颜色 / 粗细 / 笔头 / 块大小）"""
-        return (self.mode in ("pen", "arrow", "mosaic", "rect", "ellipse")
-                or self._arrow_opts())
+        return self._pen_opts() or self.mode in ("arrow", "mosaic") or self._arrow_opts()
 
     def _pen_opts(self):
         """颜色 + 粗细两排：画笔、方框、圆形共用同一组选项"""
-        return self.mode in ("pen", "rect", "ellipse")
+        return (self.mode in ("pen", "rect", "ellipse") or
+                bool(self.sel_shape and self.sel_shape.get("t") in ("rect", "ellipse")))
 
     def _arrow_opts(self):
         """选中箭头时只露出颜色点（箭头可改颜色）"""
@@ -6372,7 +6326,9 @@ class App:
                         self._apply_opts()
                     elif name.startswith("@penw"):
                         self.pen_width = int(name[5:])
-                        user32.SetCursor(self._pen_cursor())
+                        self._apply_opts()
+                        if self.mode == "pen":
+                            user32.SetCursor(self._pen_cursor())
                     elif name.startswith("@brush"):
                         self.mosaic_brush = int(name[6:])
                         user32.SetCursor(self._brush_cursor())
@@ -6385,16 +6341,9 @@ class App:
                 kind = TB_ITEMS[i][0]
                 if kind == "reselect":
                     self._close_tool()
-                    self.sel = None
-                    self.sel_shape = None
-                    self.shapes = []
-                    self.mode = None
+                    self._reset_editor()
                     self._cancel_probes()
                     self._update_auto(*self.mouse)
-                    # 撤销栈也要清：否则 Ctrl+Z 能把上一轮的标注
-                    # 整批拉回到新选区里（坐标还是旧的，看着像乱码）
-                    self.undo_stack.clear()
-                    self.redo_stack.clear()
                     self._redraw_overlay()
                 elif kind in ANNO_KINDS:
                     # 再点一次同一个工具 = 退出该模式。这里必须穷举 TB_ITEMS

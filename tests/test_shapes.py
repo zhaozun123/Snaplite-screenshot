@@ -150,7 +150,7 @@ def main():
     check("圆心为空", not (b4 > 170 and r4 < 110), "rgb=(%d,%d,%d)" % (r4, g4, b4))
 
     # 10) 撤销
-    app._push_snap([])
+    app._push_snap((app.sel, []))
     app._undo()
     check("撤销恢复", len(app.shapes) == 0)
 
