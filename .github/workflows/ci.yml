@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, refactor/capture-responsiveness]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -20,7 +20,9 @@ jobs:
           python-version: '3.11'
 
       - name: 语法编译检查
-        run: python -m py_compile snap.py
+        run: |
+          python -m py_compile snap.py capture_probe.py
+          python tests/test_capture_probe.py
 
       - name: 未定义名检查（symtable，精确）
         run: python tools/check_undefined.py
